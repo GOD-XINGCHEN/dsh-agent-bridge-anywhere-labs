@@ -131,6 +131,7 @@
     "@deepseek-ai/dsh-commands": "0.2.3-alpha.4",
     "@deepseek-ai/dsh-compaction": "0.2.3-alpha.4",
     "@deepseek-ai/dsh-credentials": "0.2.3-alpha.4",
+    "@deepseek-ai/dsh-cua": "0.2.3-alpha.4",
     "@deepseek-ai/dsh-error": "0.2.3-alpha.4",
     "@deepseek-ai/dsh-file-reference": "0.2.3-alpha.4",
     "@deepseek-ai/dsh-fs": "0.2.3-alpha.4",
