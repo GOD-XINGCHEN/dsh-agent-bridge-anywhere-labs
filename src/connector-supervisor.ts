@@ -13,13 +13,16 @@ import { processAlive } from './endpoint.js'
 import { detectDesktop, type DesktopDetection } from './desktop/detect.js'
 import { desktopLaunchUrl, launchDesktop, type DesktopLauncher } from './desktop/launch.js'
 import { silentLog, type Log } from './host/log.js'
+import type { ConnectorBootstrapLogs } from './logs/connector-logs.js'
+import { startupFailureDiagnostic } from './logs/sanitize.js'
 import {
   DEFAULT_CONNECTOR_SERVER_URL, defaultConnectorDataDir, normalizeServerUrl, readConnectorSettings, writeConnectorSettings,
 } from './connector-settings.js'
+import { ConnectorUpdater, type ResolvedConnectorLaunch } from './connector-updater.js'
 import {
   DEFAULT_CONNECTOR_SETTINGS, type ConnectorDelegatedKind, type ConnectorDesktopState, type ConnectorManagementState,
   type ConnectorOwnership, type ConnectorPairingSummary, type ConnectorPendingLogin,
-  type ConnectorSettings, type ConnectorStatusSummary,
+  type ConnectorSettings, type ConnectorStatusSummary, type StartupFailureDiagnostic,
 } from './management-contract.js'
 
 /**
@@ -49,6 +52,8 @@ const STOP_TIMEOUT_MS = 5_000
 const KILL_TIMEOUT_MS = 2_000
 const DELEGATED_POLL_MS = 5_000
 const DESKTOP_POLL_MS = process.platform === 'win32' ? 5_000 : 2_500
+const AUTO_UPDATE_INITIAL_DELAY_MS = 15_000
+const AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const MAX_STDERR_BYTES = 8_192
 
 const ACTIVE_PAIRING_STATUSES = new Set<ConnectorPairingSummary['status']>([
@@ -145,6 +150,12 @@ export interface ConnectorSupervisorOptions {
   enableDesktopHandoff?: boolean
   detectDesktop?: () => Promise<DesktopDetection>
   launchDesktop?: DesktopLauncher
+  updater?: ConnectorUpdater
+  enableAutoUpdate?: boolean
+  autoUpdateInitialDelayMs?: number
+  autoUpdateIntervalMs?: number
+  bootstrapLogs?: ConnectorBootstrapLogs
+  onStartupFailure?: (failure: StartupFailureDiagnostic | null) => void
   log?: Log
 }
 
@@ -247,8 +258,14 @@ export class ConnectorSupervisor {
   readonly delegatedPollMs: number
   readonly desktopPollMs: number
   readonly desktopHandoffEnabled: boolean
+  readonly updater: ConnectorUpdater
   private readonly detectDesktopFn: () => Promise<DesktopDetection>
   private readonly launchDesktopFn: DesktopLauncher
+  private readonly enableAutoUpdate: boolean
+  private readonly autoUpdateInitialDelayMs: number
+  private readonly autoUpdateIntervalMs: number
+  private readonly bootstrapLogs: ConnectorBootstrapLogs | undefined
+  private readonly onStartupFailure: ((failure: StartupFailureDiagnostic | null) => void) | undefined
   private readonly log: Log
 
   private mutex: Promise<unknown> = Promise.resolve()
@@ -262,12 +279,17 @@ export class ConnectorSupervisor {
   private pendingLogin: ConnectorPendingLogin | undefined
   private pairings = new Map<string, ConnectorPairingSummary>()
   private lastError: string | undefined
+  private startupFailure: StartupFailureDiagnostic | null = null
   private child: ChildProcess | undefined
+  private activeLaunch: ResolvedConnectorLaunch | undefined
+  private activeLaunchAt = 0
   private adminMesh: Mesh | undefined
   private watchAbort: AbortController | undefined
   private loginWatchAbort: AbortController | undefined
   private roleTimer: NodeJS.Timeout | undefined
   private roleTickInFlight = false
+  private autoUpdateInitialTimer: NodeJS.Timeout | undefined
+  private autoUpdateTimer: NodeJS.Timeout | undefined
 
   constructor(options: ConnectorSupervisorOptions) {
     this.dataDir = options.dataDir
@@ -285,7 +307,33 @@ export class ConnectorSupervisor {
     this.detectDesktopFn = options.detectDesktop ?? (() => detectDesktop())
     this.launchDesktopFn = options.launchDesktop ?? launchDesktop
     this.desktopState = this.desktopHandoffEnabled ? { status: 'absent', canOpen: false } : undefined
+    this.bootstrapLogs = options.bootstrapLogs
+    this.onStartupFailure = options.onStartupFailure
     this.log = options.log ?? silentLog
+    this.updater = options.updater ?? new ConnectorUpdater({
+      bridgeHome: options.bridgeHome,
+      bundledEntryPath: options.entryPath,
+      log: this.log,
+    })
+    this.enableAutoUpdate = options.enableAutoUpdate
+      ?? (process.env.DSH_BRIDGE_CONNECTOR_AUTO_UPDATE !== '0' && process.env.NODE_ENV !== 'test')
+    this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs ?? AUTO_UPDATE_INITIAL_DELAY_MS
+    this.autoUpdateIntervalMs = options.autoUpdateIntervalMs ?? AUTO_UPDATE_INTERVAL_MS
+  }
+
+  startupDiagnostic(): StartupFailureDiagnostic | null {
+    return this.startupFailure ? { ...this.startupFailure } : null
+  }
+
+  private setStartupFailure(error: unknown | null, event = 'connector.start_failed'): void {
+    if (error === null) {
+      if (this.startupFailure === null) return
+      this.startupFailure = null
+      this.onStartupFailure?.(null)
+      return
+    }
+    this.startupFailure = startupFailureDiagnostic(error, 'plugin', event)
+    this.onStartupFailure?.({ ...this.startupFailure })
   }
 
   private exclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -341,6 +389,41 @@ export class ConnectorSupervisor {
     }
   }
 
+  private clearAutoUpdateWatch(): void {
+    if (this.autoUpdateInitialTimer) {
+      clearTimeout(this.autoUpdateInitialTimer)
+      this.autoUpdateInitialTimer = undefined
+    }
+    if (this.autoUpdateTimer) {
+      clearInterval(this.autoUpdateTimer)
+      this.autoUpdateTimer = undefined
+    }
+  }
+
+  private ensureAutoUpdateWatch(): void {
+    if (!this.enableAutoUpdate || this.settings.autoUpdate === false || this.closing) {
+      this.clearAutoUpdateWatch()
+      return
+    }
+    if (this.autoUpdateInitialTimer || this.autoUpdateTimer) return
+    const runTick = () => {
+      if (this.closing || this.settings.autoUpdate === false || !this.settings.enabled) return
+      if (this.ownership === 'delegated') return
+      void this.checkForUpdate().catch(() => undefined)
+    }
+    if (this.autoUpdateIntervalMs > 0) {
+      this.autoUpdateTimer = setInterval(runTick, this.autoUpdateIntervalMs)
+      this.autoUpdateTimer.unref()
+    }
+    if (this.autoUpdateInitialDelayMs >= 0) {
+      this.autoUpdateInitialTimer = setTimeout(() => {
+        this.autoUpdateInitialTimer = undefined
+        runTick()
+      }, this.autoUpdateInitialDelayMs)
+      this.autoUpdateInitialTimer.unref()
+    }
+  }
+
   private ensureRoleWatch(): void {
     const pollMs = this.desktopHandoffEnabled ? this.desktopPollMs : this.delegatedPollMs
     if (
@@ -389,6 +472,7 @@ export class ConnectorSupervisor {
     this.pendingLogin = undefined
     this.pairings.clear()
     this.lastError = undefined
+    this.setStartupFailure(null)
     this.ensureRoleWatch()
   }
 
@@ -404,16 +488,23 @@ export class ConnectorSupervisor {
     this.pendingLogin = undefined
     this.pairings.clear()
     this.lastError = detected.message
+    this.setStartupFailure(new Error(detected.message), 'desktop.detect_failed')
     this.ensureRoleWatch()
   }
 
   private setDelegated(raw: RawLocalAdminStatus): void {
+    const nextKind: ConnectorDelegatedKind = raw.host_mode === 'rpc' ? 'desktop' : 'cli'
+    const changed = this.ownership !== 'delegated' || this.delegatedKind !== nextKind
     this.ownership = 'delegated'
-    this.delegatedKind = raw.host_mode === 'rpc' ? 'desktop' : 'cli'
+    this.delegatedKind = nextKind
     this.status = toStatusSummary(raw)
     this.pendingLogin = undefined
     this.pairings.clear()
     this.lastError = undefined
+    this.setStartupFailure(null)
+    if (changed) {
+      this.log.info(`agent-bridge: connector.delegated (${nextKind})`)
+    }
     this.ensureRoleWatch()
   }
 
@@ -455,6 +546,7 @@ export class ConnectorSupervisor {
     const child = this.child
     this.child = undefined
     if (!child) return
+    this.bootstrapLogs?.record('stopping managed connector')
 
     const exited = new Promise<void>(resolve => {
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -567,13 +659,34 @@ export class ConnectorSupervisor {
   }
 
   private async spawnManaged(generation: number): Promise<void> {
+    const launch = await this.updater.resolveLaunch(false)
+    this.activeLaunch = launch
+    this.activeLaunchAt = Date.now()
+    try {
+      await this.spawnManagedWithLaunch(generation, launch)
+    } catch (error) {
+      if (launch.source !== 'cached' || this.closing || generation !== this.generation) {
+        throw error
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      await this.updater.markFailed(launch.sha256, reason)
+      const bundled = await this.updater.resolveLaunch(true)
+      this.activeLaunch = bundled
+      this.activeLaunchAt = Date.now()
+      await this.spawnManagedWithLaunch(generation, bundled)
+    }
+  }
+
+  private async spawnManagedWithLaunch(generation: number, launch: ResolvedConnectorLaunch): Promise<void> {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(this.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      ...(launch.source === 'cached' ? { DSH_BRIDGE_CONNECTOR_OVERRIDE: launch.overridePath } : {}),
       AA_CONNECTOR_DATA_DIR: this.dataDir,
       DSH_AGENT_BRIDGE_HOME: this.bridgeHome,
     }
     const args = [this.entryPath, 'serve', '--rpc', '--shutdown-on-stdin-close', '--data-dir', this.dataDir]
+    this.bootstrapLogs?.record(`starting connector (${launch.source} ${launch.version} ${launch.commit.slice(0, 8)})`)
     const child = spawn(this.execPath, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env,
@@ -585,6 +698,7 @@ export class ConnectorSupervisor {
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
       stderrBuf = `${stderrBuf}${chunk}`.slice(-MAX_STDERR_BYTES)
+      this.bootstrapLogs?.output(chunk)
     })
 
     const ready = await new Promise<ConnectorReadyPayload>((resolve, reject) => {
@@ -635,6 +749,9 @@ export class ConnectorSupervisor {
       }
       const onError = (err: Error) => finishError(err)
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        this.bootstrapLogs?.finish()
+        this.bootstrapLogs?.record(`connector exited before ready (${code ?? signal ?? 'unknown'})`)
+        void this.bootstrapLogs?.flush().catch(() => undefined)
         const detail = parseStderrMessage(stderrBuf)
         finishError(new Error(detail ?? `Connector exited before ready (${code ?? signal ?? 'unknown'})`))
       }
@@ -651,6 +768,9 @@ export class ConnectorSupervisor {
       if (this.child === child) await this.stopManagedInternal()
       return
     }
+    this.bootstrapLogs?.addSecret(ready.admin_token)
+    this.bootstrapLogs?.record(`connector ready (pid ${child.pid ?? 'unknown'})`)
+    void this.bootstrapLogs?.flush().catch(() => undefined)
 
     if (this.desktopHandoffEnabled) {
       const detected = await this.detectCurrentDesktop()
@@ -677,6 +797,9 @@ export class ConnectorSupervisor {
     }
 
     child.once('exit', (code, signal) => {
+      this.bootstrapLogs?.finish()
+      this.bootstrapLogs?.record(`connector exited (${code ?? signal ?? 'unknown'})`)
+      void this.bootstrapLogs?.flush().catch(() => undefined)
       if (this.child !== child) return
       this.child = undefined
       this.watchAbort?.abort()
@@ -716,6 +839,8 @@ export class ConnectorSupervisor {
     this.ownership = 'managed'
     this.delegatedKind = undefined
     this.lastError = undefined
+    this.setStartupFailure(null)
+    this.log.info(`agent-bridge: connector.ready (version ${this.status?.connectorVersion ?? launch.version})`)
     this.startWatchStreams(generation, mesh)
   }
 
@@ -735,12 +860,33 @@ export class ConnectorSupervisor {
         this.desktopState = { status: 'absent', canOpen: false }
       }
       if (await this.checkExternalOrLock()) return
+      if (this.activeLaunch?.source === 'cached' && Date.now() - this.activeLaunchAt < 10_000 && this.settings.enabled) {
+        const failedSha = this.activeLaunch.sha256
+        this.activeLaunch = undefined
+        await this.updater.markFailed(failedSha, message)
+        const nextGen = ++this.generation
+        this.ownership = 'starting'
+        this.lastError = undefined
+        try {
+          const bundled = await this.updater.resolveLaunch(true)
+          this.activeLaunch = bundled
+          this.activeLaunchAt = Date.now()
+          await this.spawnManagedWithLaunch(nextGen, bundled)
+          return
+        } catch (fallbackError) {
+          this.ownership = 'error'
+          this.lastError = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+          this.setStartupFailure(fallbackError, 'connector.start_failed')
+          return
+        }
+      }
       this.ownership = 'error'
       this.delegatedKind = undefined
       this.status = undefined
       this.pendingLogin = undefined
       this.pairings.clear()
       this.lastError = message
+      this.setStartupFailure(new Error(message), 'connector.exited')
       this.log.warn(`agent-bridge: connector exited unexpectedly: ${message}`)
     })
   }
@@ -797,10 +943,12 @@ export class ConnectorSupervisor {
           this.pendingLogin = undefined
           this.pairings.clear()
           this.lastError = error instanceof Error ? error.message : String(error)
+          this.setStartupFailure(error, 'connector.start_failed')
           this.log.warn('agent-bridge: failed to take over embedded connector', error)
         }
       }
       this.ensureRoleWatch()
+      this.ensureAutoUpdateWatch()
       return this.snapshot()
     }
 
@@ -812,10 +960,12 @@ export class ConnectorSupervisor {
       this.lastError = undefined
     }
     this.ensureRoleWatch()
+    this.ensureAutoUpdateWatch()
     return this.snapshot()
   }
 
   async start(): Promise<ConnectorManagementState> {
+    await this.updater.resolveLaunch().catch(() => undefined)
     return this.exclusive(() => this.syncRoleInternal({ syncDetails: true, allowRecover: true }))
   }
 
@@ -881,12 +1031,56 @@ export class ConnectorSupervisor {
         this.pendingLogin = undefined
         this.pairings.clear()
         this.lastError = undefined
+        this.setStartupFailure(null)
+        this.log.info('agent-bridge: connector.stopped')
         this.ensureRoleWatch()
         return this.snapshot()
       })
     }
 
     return this.start()
+  }
+
+  async setAutoUpdate(enabled: boolean): Promise<ConnectorManagementState> {
+    const nextSettings = await this.exclusive(async () => {
+      const current = await this.loadSettings()
+      return await writeConnectorSettings(this.bridgeHome, { ...current, autoUpdate: enabled })
+    })
+    this.settings = nextSettings
+    this.ensureAutoUpdateWatch()
+    return this.snapshot()
+  }
+
+  async checkForUpdate(): Promise<ConnectorManagementState> {
+    const result = await this.updater.checkAndDownload()
+    if (result.status !== 'updated' || this.closing) {
+      return this.snapshot()
+    }
+    this.log.info(`agent-bridge: connector.updated (${result.version})`)
+    return this.exclusive(async () => {
+      if (this.closing || this.ownership !== 'managed' || !this.settings.enabled || this.pendingLogin) {
+        return this.snapshot()
+      }
+      this.generation++
+      const generation = this.generation
+      await this.stopManagedInternal()
+      this.ownership = 'starting'
+      this.lastError = undefined
+      try {
+        await this.spawnManaged(generation)
+      } catch (error) {
+        if (generation === this.generation && !this.closing) {
+          this.ownership = 'error'
+          this.status = undefined
+          this.pendingLogin = undefined
+          this.pairings.clear()
+          this.lastError = error instanceof Error ? error.message : String(error)
+          this.setStartupFailure(error, 'connector.update_failed')
+          this.log.warn('agent-bridge: failed to restart connector after update', error)
+        }
+      }
+      return this.snapshot()
+    })
   }
 
   private async requireStandaloneManagedMesh(): Promise<Mesh> {
@@ -1094,15 +1288,18 @@ export class ConnectorSupervisor {
       ...(this.pendingLogin ? { pendingLogin: { ...this.pendingLogin } } : {}),
       pairings: [...this.pairings.values()].map(item => ({ ...item })),
       ...(this.lastError ? { lastError: this.lastError } : {}),
+      update: this.updater.snapshot(this.settings.autoUpdate !== false),
     }
   }
 
   async close(): Promise<void> {
     this.closing = true
     this.clearRoleWatch()
+    this.clearAutoUpdateWatch()
     this.generation++
     await this.exclusive(async () => {
       this.clearRoleWatch()
+      this.clearAutoUpdateWatch()
       if (this.ownership === 'delegated') {
         this.watchAbort?.abort()
         this.watchAbort = undefined
